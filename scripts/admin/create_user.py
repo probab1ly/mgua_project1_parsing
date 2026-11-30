@@ -1,4 +1,4 @@
-"""Create or replace a TechRegulation Monitor account without exposing its password."""
+"""Create or replace an AI Regulation Monitor account without exposing its password."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def password_hash(password: str, iterations: int = 310_000) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Create a TechRegulation Monitor account.")
+    parser = argparse.ArgumentParser(description="Create an AI Regulation Monitor account.")
     parser.add_argument("username", help="Login name")
     parser.add_argument("--role", choices=("viewer", "operator", "admin"), default="viewer")
     parser.add_argument("--file", default="data/users.json", help="Path to users.json")

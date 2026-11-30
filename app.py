@@ -979,7 +979,7 @@ def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnos
         ]
         lines.extend(article_email_lines(new_articles))
         lines.extend(["", *diagnostic_brief(diagnostics)])
-        return send_email_notification("TechRegulation Monitor: новые материалы", "\n".join(lines))
+        return send_email_notification("AI Regulation Monitor: новые материалы", "\n".join(lines))
 
     lines = [
         "Еженедельная проверка выполнена.",
@@ -988,7 +988,7 @@ def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnos
         "",
         *diagnostic_brief(diagnostics),
     ]
-    return send_email_notification("TechRegulation Monitor: новых материалов нет", "\n".join(lines))
+    return send_email_notification("AI Regulation Monitor: новых материалов нет", "\n".join(lines))
 
 
 def notify_about_new_articles(previous_links: set[str], articles: list[dict]) -> bool:
