@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import socket
@@ -10,9 +11,7 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = Path(os.environ.get("AI_MONITOR_DATA_DIR", PROJECT_ROOT / "data"))
-CONFIG_FILE = DATA_DIR / "email_config.json"
-PLACEHOLDERS = {"your-login@yandex.ru", "your-address@gmail.com", "example@yandex.ru"}
+PLACEHOLDERS = {"your-login@yandex.ru", "your-address@gmail.com", "example@yandex.ru", "replace-with-email"}
 
 
 def load_dotenv_file(path: Path = PROJECT_ROOT / ".env") -> None:
@@ -29,10 +28,32 @@ def load_dotenv_file(path: Path = PROJECT_ROOT / ".env") -> None:
             os.environ[key] = value
 
 
-def load_config() -> dict:
-    if not CONFIG_FILE.exists():
-        raise FileNotFoundError(f"Файл email_config.json не найден: {CONFIG_FILE}")
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+def env_bool(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).lower() in {"1", "true", "yes", "on"}
+
+
+def load_config(config_file: Path) -> dict:
+    """Match the application's environment-first SMTP configuration."""
+    config = {
+        "enabled": env_bool("AI_MONITOR_EMAIL_ENABLED"),
+        "recipients": [
+            value.strip() for value in os.environ.get("AI_MONITOR_EMAIL_RECIPIENTS", "").split(",")
+            if value.strip()
+        ],
+        "smtp_host": os.environ.get("AI_MONITOR_SMTP_HOST", ""),
+        "smtp_port": os.environ.get("AI_MONITOR_SMTP_PORT", "465"),
+        "smtp_username": os.environ.get("AI_MONITOR_SMTP_USERNAME", ""),
+        "from_email": os.environ.get("AI_MONITOR_FROM_EMAIL", ""),
+        "use_ssl": env_bool("AI_MONITOR_SMTP_SSL", "1"),
+        "use_tls": env_bool("AI_MONITOR_SMTP_TLS", "0"),
+        "timeout": os.environ.get("AI_MONITOR_SMTP_TIMEOUT", "90"),
+    }
+    if not config_file.exists():
+        return config
+    file_config = json.loads(config_file.read_text(encoding="utf-8"))
+    if not isinstance(file_config, dict):
+        raise ValueError("email_config.json must contain an object")
+    return {**config, **file_config}
 
 
 def config_value(config: dict, key: str, env_key: str, default=None):
@@ -81,11 +102,20 @@ def print_connection_help(exc: Exception) -> None:
 
 
 def main() -> int:
-    load_dotenv_file()
+    parser = argparse.ArgumentParser(description="Send one test email using the monitor SMTP settings.")
+    parser.add_argument(
+        "--env-file",
+        default=os.environ.get("AI_MONITOR_ENV_FILE", PROJECT_ROOT / ".env"),
+        help="Path to .env or systemd EnvironmentFile",
+    )
+    args = parser.parse_args()
+    load_dotenv_file(Path(args.env_file))
+    data_dir = Path(os.environ.get("AI_MONITOR_DATA_DIR", PROJECT_ROOT / "data"))
+    config_file = data_dir / "email_config.json"
     try:
-        config = load_config()
+        config = load_config(config_file)
     except Exception as exc:
-        print(f"ERROR: не удалось загрузить email_config.json: {exc}")
+        print(f"ERROR: не удалось загрузить SMTP-настройки: {exc}")
         return 1
 
     recipients = [email for email in config.get("recipients", []) if email]
@@ -96,6 +126,8 @@ def main() -> int:
     sender = config_value(config, "from_email", "AI_MONITOR_FROM_EMAIL") or username
     use_tls = config_bool(config, "use_tls", False)
     use_ssl = config_bool(config, "use_ssl", True) or config_bool(config, "smtp_ssl", False)
+    if use_ssl:
+        use_tls = False
     timeout = int(config_value(config, "timeout", "AI_MONITOR_SMTP_TIMEOUT", 45))
 
     missing = []

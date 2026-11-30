@@ -27,7 +27,7 @@
 1. Выполнить шаги из `README.md`, раздел «Развертывание на Ubuntu VPS».
 2. Заменить домен `example.org` в Nginx-конфигурации и получить TLS-сертификат.
 3. Заполнить `/etc/ai-regulation-monitor.env`, включая новый секрет Flask и пароль приложения Yandex.
-4. Выполнить реальную тестовую отправку из `quality_assurance/tools/smtp_test.py` уже с сети VPS.
+4. Выполнить реальную тестовую отправку из `quality_assurance/tools/smtp_test.py --env-file /etc/ai-regulation-monitor.env` уже с сети VPS.
 5. Убедиться, что экземпляр приложения и планировщик существуют в одном экземпляре для каталога `/var/lib/ai-regulation-monitor`.
 6. После первого полного обновления просмотреть `journalctl -u ai-regulation-monitor` и диагностику источников в интерфейсе.
 

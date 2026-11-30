@@ -129,3 +129,9 @@ sudo -u ai-monitor git -C /opt/ai-regulation-monitor pull --ff-only
 sudo -u ai-monitor /opt/ai-regulation-monitor/.venv/bin/pip install -r /opt/ai-regulation-monitor/requirements.txt
 sudo systemctl start ai-regulation-monitor
 ```
+
+Проверка Yandex SMTP на сервере использует те же переменные, что и сервис, и отправляет одно тестовое письмо:
+
+```bash
+sudo -u ai-monitor /opt/ai-regulation-monitor/.venv/bin/python /opt/ai-regulation-monitor/quality_assurance/tools/smtp_test.py --env-file /etc/ai-regulation-monitor.env
+```
