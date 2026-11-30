@@ -11,12 +11,13 @@ import smtplib
 import time
 import urllib.parse
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, g, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill, Side, Border
 
@@ -43,6 +44,7 @@ from scraper import (
     clean_html,
     date_temporal_status,
     active_source,
+    source_diagnostics_snapshot,
 )
 
 
@@ -73,10 +75,9 @@ def load_dotenv_file(path: Path = Path(".env")) -> None:
 
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv_file(BASE_DIR / ".env")
 DATA_DIR = Path(os.environ.get("AI_MONITOR_DATA_DIR", BASE_DIR / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-load_dotenv_file(BASE_DIR / ".env")
 
 SECRET_KEY_FILE = DATA_DIR / ".ai_monitor_secret"
 
@@ -133,10 +134,12 @@ LOGIN_RATE_LOCK = threading.Lock()
 LOGIN_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
 LOGIN_RATE_WINDOW_SECONDS = 15 * 60
 LOGIN_RATE_MAX_ATTEMPTS = 10
-WEEKLY_REFRESH_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+HISTORY_MAX_RECORDS = 20
+VALID_USER_ROLES = {"viewer", "operator", "admin"}
 
-USERS: dict[str, str] = {}
+USERS: dict[str, str | dict] = {}
 _cache_file_mtime = 0.0
+_refresh_lock_token: str | None = None
 
 _cache: dict = {
     "articles": [],
@@ -150,8 +153,16 @@ _cache: dict = {
     "refresh_status": "idle",
     "refresh_error": None,
     "refresh_finished_at": None,
+    "notification_status": "not_requested",
+    "notification_error": None,
+    "notification_sent_at": None,
 }
 
+
+@app.before_request
+def prepare_request_nonce() -> None:
+    """Create a nonce for the one trusted script embedded by the Flask template."""
+    g.csp_nonce = secrets.token_urlsafe(18)
 
 
 @app.after_request
@@ -163,12 +174,15 @@ def add_security_headers(response):
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "font-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+        f"font-src 'self'; script-src 'self' 'nonce-{getattr(g, 'csp_nonce', '')}'; connect-src 'self'; "
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     )
     if request.is_secure:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     response.headers.pop("Access-Control-Allow-Origin", None)
+    if session.get("user") in USERS and not request.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "no-store, private")
+        response.headers.setdefault("Pragma", "no-cache")
     return response
 
 
@@ -219,7 +233,7 @@ def safe_next_url(value: str | None) -> str:
 
 
 def neutralize_spreadsheet_value(value):
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
 
@@ -336,7 +350,8 @@ def validate_and_analyze_article(article: dict) -> dict | None:
     return attach_analysis(article, title, enriched_text if source_name in OFFICIAL_SOURCE_NAMES else summary)
 
 
-def load_users() -> dict[str, str]:
+def load_users() -> dict[str, str | dict]:
+    """Load explicit roles, while retaining a safe migration path for legacy hashes."""
     if not USERS_FILE.exists():
         logger.error("Файл users.json не найден. Авторизация невозможна.")
         return {}
@@ -346,11 +361,24 @@ def load_users() -> dict[str, str]:
         users = data.get("users", {})
         if not isinstance(users, dict):
             raise ValueError("Поле users должно быть объектом")
-        return {
-            str(username).strip(): str(password_hash)
-            for username, password_hash in users.items()
-            if str(username).strip() and str(password_hash).startswith("pbkdf2_sha256$")
-        }
+        result: dict[str, str | dict] = {}
+        for username, record in users.items():
+            normalized_username = str(username).strip()
+            if not normalized_username:
+                continue
+            if isinstance(record, dict):
+                password_hash = str(record.get("password_hash", ""))
+                role = str(record.get("role", "viewer")).lower()
+                if password_hash.startswith("pbkdf2_sha256$") and role in VALID_USER_ROLES:
+                    result[normalized_username] = {"password_hash": password_hash, "role": role}
+                continue
+            # Old records have no role. They can browse and run a refresh, but cannot
+            # access administrative operations until migrated to the explicit format.
+            password_hash = str(record)
+            if password_hash.startswith("pbkdf2_sha256$"):
+                logger.warning("User %s uses legacy users.json format; assign an explicit role before production.", normalized_username)
+                result[normalized_username] = password_hash
+        return result
     except Exception as e:
         logger.error(f"Ошибка загрузки пользователей из users.json: {e}")
         return {}
@@ -372,6 +400,23 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+def user_password_hash(username: str) -> str:
+    record = USERS.get(username)
+    if isinstance(record, dict):
+        return str(record.get("password_hash", ""))
+    return str(record or "")
+
+
+def user_role(username: str | None) -> str:
+    record = USERS.get(username or "")
+    if isinstance(record, dict):
+        role = str(record.get("role", "viewer")).lower()
+        return role if role in VALID_USER_ROLES else "viewer"
+    # Legacy password-only records keep the monitoring workflow available but do
+    # not receive destructive or configuration privileges.
+    return "operator" if record else "viewer"
+
+
 def login_required(view_func):
     @wraps(view_func)
     def wrapped(*args, **kwargs):
@@ -384,8 +429,25 @@ def login_required(view_func):
     return wrapped
 
 
+def roles_required(*roles: str):
+    """Require an authenticated account with one of the listed application roles."""
+    allowed = set(roles)
+
+    def decorator(view_func):
+        @wraps(view_func)
+        def wrapped(*args, **kwargs):
+            username = session.get("user")
+            if username not in USERS:
+                return jsonify({"error": "authentication_required"}), 401
+            if user_role(username) not in allowed:
+                return jsonify({"error": "insufficient_permissions"}), 403
+            return view_func(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
 USERS.update(load_users())
-DUMMY_PASSWORD_HASH = next(iter(USERS.values()), "pbkdf2_sha256$260000$dummy$"
+DUMMY_PASSWORD_HASH = next((user_password_hash(username) for username in USERS), "pbkdf2_sha256$260000$dummy$"
     "059d8ce6687bd7309efab7af4d7b55557bfc51a7c4cfa9770602cd18f337a04b")
 
 
@@ -408,6 +470,7 @@ def article_counts(articles: list[dict]) -> dict:
 
 
 def acquire_refresh_lock(owner: str) -> bool:
+    global _refresh_lock_token
     with CACHE_LOCK:
         if _cache.get("loading"):
             return False
@@ -420,6 +483,7 @@ def acquire_refresh_lock(owner: str) -> bool:
             except OSError:
                 return False
         try:
+            lock_token = secrets.token_urlsafe(24)
             descriptor = os.open(
                 str(REFRESH_LOCK_FILE),
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
@@ -429,20 +493,33 @@ def acquire_refresh_lock(owner: str) -> bool:
                     "pid": os.getpid(),
                     "owner": owner,
                     "started_at": datetime.now(timezone.utc).isoformat(),
+                    "token": lock_token,
                 }, ensure_ascii=False))
         except FileExistsError:
             return False
         _cache["loading"] = True
         _cache["refresh_owner"] = owner
+        _refresh_lock_token = lock_token
         return True
 
 
 def release_refresh_lock() -> None:
+    global _refresh_lock_token
     with CACHE_LOCK:
         _cache["loading"] = False
         _cache["refresh_owner"] = None
+    token = _refresh_lock_token
+    _refresh_lock_token = None
     try:
-        REFRESH_LOCK_FILE.unlink(missing_ok=True)
+        if not REFRESH_LOCK_FILE.exists():
+            return
+        try:
+            lock_data = json.loads(REFRESH_LOCK_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            lock_data = {}
+        # A stale process must not remove a lock acquired later by another process.
+        if token and hmac.compare_digest(str(lock_data.get("token", "")), token):
+            REFRESH_LOCK_FILE.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning(f"Не удалось удалить файл блокировки обновления: {exc}")
 
@@ -465,6 +542,35 @@ def write_history_index(history: list[dict]) -> None:
     with HISTORY_LOCK:
         temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, HISTORY_INDEX_FILE)
+
+
+def prune_update_history(history: list[dict], max_records: int = HISTORY_MAX_RECORDS) -> tuple[list[dict], int, int]:
+    """Keep the newest history records and remove only their unreferenced reports."""
+    try:
+        limit = max(1, int(max_records))
+    except (TypeError, ValueError):
+        limit = HISTORY_MAX_RECORDS
+    kept = list(history[:limit])
+    retained_filenames = {
+        str(item.get("excel_file", ""))
+        for item in kept
+        if str(item.get("excel_file", ""))
+    }
+    deleted_files = 0
+    failed_files = 0
+    for record in history[limit:]:
+        filename = str(record.get("excel_file", ""))
+        if not filename or filename in retained_filenames or "/" in filename or "\\" in filename:
+            continue
+        path = HISTORY_DIR / filename
+        try:
+            if path.exists() and path.is_file():
+                path.unlink()
+                deleted_files += 1
+        except OSError:
+            failed_files += 1
+    return kept, deleted_files, failed_files
+
 
 
 def clear_update_history() -> dict:
@@ -699,19 +805,20 @@ def smtp_security_settings(config: dict, port: int) -> tuple[bool, bool]:
 def email_status_payload() -> dict:
     config = load_email_config()
     recipients = [r for r in config.get("recipients", []) if r]
+    enabled = config_bool(config, "enabled")
     host = configured_email_value(config.get("smtp_host"), os.environ.get("AI_MONITOR_SMTP_HOST"))
     username = configured_email_value(config.get("smtp_username"), os.environ.get("AI_MONITOR_SMTP_USERNAME"))
     sender = configured_email_value(config.get("from_email"), os.environ.get("AI_MONITOR_FROM_EMAIL"), username)
     password = configured_email_value(os.environ.get("AI_MONITOR_SMTP_PASSWORD"))
     return {
-        "enabled": bool(config.get("enabled")),
+        "enabled": enabled,
         "recipients": recipients,
         "recipients_count": len(recipients),
         "smtp_host_set": bool(host),
         "from_email_set": bool(sender),
         "smtp_username_set": bool(username),
         "smtp_password_set": bool(password),
-        "ready": bool(config.get("enabled") and recipients and host and sender and username and password),
+        "ready": bool(enabled and recipients and host and sender and username and password),
     }
 
 
@@ -723,26 +830,49 @@ def config_bool(config: dict, key: str, default: bool = False) -> bool:
 
 
 def load_email_config() -> dict:
+    env_config = {
+        "enabled": env_bool("AI_MONITOR_EMAIL_ENABLED"),
+        "recipients": [
+            item.strip() for item in os.environ.get("AI_MONITOR_EMAIL_RECIPIENTS", "").split(",")
+            if item.strip()
+        ],
+        "smtp_host": os.environ.get("AI_MONITOR_SMTP_HOST", ""),
+        "smtp_port": os.environ.get("AI_MONITOR_SMTP_PORT", "465"),
+        "smtp_username": os.environ.get("AI_MONITOR_SMTP_USERNAME", ""),
+        "from_email": os.environ.get("AI_MONITOR_FROM_EMAIL", ""),
+        "use_ssl": env_bool("AI_MONITOR_SMTP_SSL", "1"),
+        "use_tls": env_bool("AI_MONITOR_SMTP_TLS", "0"),
+        "timeout": os.environ.get("AI_MONITOR_SMTP_TIMEOUT", "90"),
+    }
     if not EMAIL_CONFIG_FILE.exists():
-        return {"enabled": False, "recipients": []}
+        return env_config
     try:
-        config = json.loads(EMAIL_CONFIG_FILE.read_text(encoding="utf-8"))
+        file_config = json.loads(EMAIL_CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(file_config, dict):
+            raise ValueError("email_config.json must contain an object")
+        config = {**env_config, **file_config}
         config.setdefault("enabled", False)
         config.setdefault("recipients", [])
         return config
     except Exception as e:
         logger.error(f"Ошибка загрузки email_config.json: {e}")
-        return {"enabled": False, "recipients": []}
+        return env_config
 
 
 def send_email_notification(subject: str, body: str) -> bool:
     config = load_email_config()
     recipients = [r for r in config.get("recipients", []) if r]
-    if not config.get("enabled") or not recipients:
+    if not config_bool(config, "enabled") or not recipients:
         return False
 
     host = configured_email_value(config.get("smtp_host"), os.environ.get("AI_MONITOR_SMTP_HOST"))
-    port = int(config.get("smtp_port") or os.environ.get("AI_MONITOR_SMTP_PORT", "465"))
+    try:
+        port = int(config.get("smtp_port") or os.environ.get("AI_MONITOR_SMTP_PORT", "465"))
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except (TypeError, ValueError):
+        logger.warning("Email не отправлен: указан некорректный SMTP-порт")
+        return False
     username = configured_email_value(config.get("smtp_username"), os.environ.get("AI_MONITOR_SMTP_USERNAME"))
     password = configured_email_value(os.environ.get("AI_MONITOR_SMTP_PASSWORD"))
     sender = configured_email_value(config.get("from_email"), os.environ.get("AI_MONITOR_FROM_EMAIL"), username)
@@ -832,7 +962,7 @@ def article_email_lines(articles: list[dict]) -> list[str]:
     return lines
 
 
-def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnostics: list[dict] | None = None) -> None:
+def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnostics: list[dict] | None = None) -> bool:
     diagnostics = diagnostics or []
     new_articles = [
         a for a in articles
@@ -849,8 +979,7 @@ def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnos
         ]
         lines.extend(article_email_lines(new_articles))
         lines.extend(["", *diagnostic_brief(diagnostics)])
-        send_email_notification("AI Regulation Monitor: новые материалы", "\n".join(lines))
-        return
+        return send_email_notification("AI Regulation Monitor: новые материалы", "\n".join(lines))
 
     lines = [
         "Еженедельная проверка выполнена.",
@@ -859,11 +988,11 @@ def notify_about_refresh(previous_links: set[str], articles: list[dict], diagnos
         "",
         *diagnostic_brief(diagnostics),
     ]
-    send_email_notification("AI Regulation Monitor: новых материалов нет", "\n".join(lines))
+    return send_email_notification("AI Regulation Monitor: новых материалов нет", "\n".join(lines))
 
 
-def notify_about_new_articles(previous_links: set[str], articles: list[dict]) -> None:
-    notify_about_refresh(previous_links, articles, [])
+def notify_about_new_articles(previous_links: set[str], articles: list[dict]) -> bool:
+    return notify_about_refresh(previous_links, articles, [])
 
 
 def human_status(status: str) -> str:
@@ -1026,7 +1155,9 @@ def save_update_history(articles: list[dict], diagnostics: list[dict], auto_refr
     try:
         HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         created_at = datetime.now(timezone.utc).isoformat()
-        record_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        # The random suffix prevents two worker threads from reusing a timestamp
+        # and silently overwriting the same report/index record.
+        record_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}_{secrets.token_hex(4)}"
         filename = f"update_{record_id}.xlsx"
         file_path = HISTORY_DIR / filename
         build_excel_report(articles, diagnostics, created_at, file_path)
@@ -1048,7 +1179,15 @@ def save_update_history(articles: list[dict], diagnostics: list[dict], auto_refr
         with HISTORY_LOCK:
             history = [item for item in read_history_index() if item.get("id") != record_id]
             history.insert(0, record)
-            write_history_index(history[:100])
+            history, deleted_files, failed_files = prune_update_history(history)
+            write_history_index(history)
+        if deleted_files or failed_files:
+            logger.info(
+                "История обновлений ограничена %s отчётами: удалено файлов %s, ошибок удаления %s",
+                HISTORY_MAX_RECORDS,
+                deleted_files,
+                failed_files,
+            )
         logger.info(f"Отчёт обновления сохранён: {file_path}")
         return record
     except Exception as e:
@@ -1173,6 +1312,9 @@ def refresh_articles(
         _cache["refresh_status"] = "running"
         _cache["refresh_error"] = None
         _cache["refresh_finished_at"] = None
+        _cache["notification_status"] = "pending" if send_notifications else "not_requested"
+        _cache["notification_error"] = None
+        _cache["notification_sent_at"] = None
         previous_articles = list(_cache.get("articles", []))
         previous_links = {
             normalize_article_link(a.get("link", ""))
@@ -1216,12 +1358,19 @@ def refresh_articles(
         if auto_refresh:
             with CACHE_LOCK:
                 _cache["last_auto_refresh"] = refresh_time
+        notification_sent = None
         if send_notifications:
-            notify_about_refresh(previous_links, articles, diagnostics)
+            notification_sent = notify_about_refresh(previous_links, articles, diagnostics)
         with CACHE_LOCK:
             _cache["refresh_status"] = "success"
             _cache["refresh_error"] = None
             _cache["refresh_finished_at"] = datetime.now(timezone.utc).isoformat()
+            if notification_sent is True:
+                _cache["notification_status"] = "sent"
+                _cache["notification_sent_at"] = datetime.now(timezone.utc).isoformat()
+            elif notification_sent is False:
+                _cache["notification_status"] = "failed"
+                _cache["notification_error"] = "Письмо не отправлено: проверьте SMTP-настройки и журнал сервера."
         logger.info(f"✅ Обновление завершено: {len(articles)} статей")
     except Exception as e:
         with CACHE_LOCK:
@@ -1252,9 +1401,38 @@ def background_refresh(
     t.start()
 
 
+def seconds_until_next_weekly_refresh() -> float:
+    """Return the delay until the configured weekly local run, never an immediate loop."""
+    weekday_names = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    requested_day = os.environ.get("AI_MONITOR_WEEKLY_DAY", "mon").strip().lower()[:3]
+    target_weekday = weekday_names.get(requested_day, 0)
+    raw_time = os.environ.get("AI_MONITOR_WEEKLY_TIME", "09:00").strip()
+    try:
+        hour, minute = (int(value) for value in raw_time.split(":", 1))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+    except ValueError:
+        logger.warning("Некорректное AI_MONITOR_WEEKLY_TIME=%r; используется 09:00", raw_time)
+        hour, minute = 9, 0
+    try:
+        zone = ZoneInfo(os.environ.get("AI_MONITOR_TIMEZONE", "Europe/Moscow"))
+    except ZoneInfoNotFoundError:
+        logger.warning("Часовой пояс планировщика не найден; используется UTC")
+        zone = timezone.utc
+    now = datetime.now(zone)
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    days_until = (target_weekday - candidate.weekday()) % 7
+    candidate += timedelta(days=days_until)
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return max(60.0, (candidate - now).total_seconds())
+
+
 def weekly_refresh_loop() -> None:
     while True:
-        time.sleep(WEEKLY_REFRESH_INTERVAL_SECONDS)
+        delay = seconds_until_next_weekly_refresh()
+        logger.info("Следующее еженедельное обновление запланировано через %.0f секунд", delay)
+        time.sleep(delay)
         if not acquire_refresh_lock("weekly"):
             logger.info("Еженедельное обновление пропущено: уже идет сбор")
             continue
@@ -1285,7 +1463,13 @@ def healthz():
 @app.route("/")
 @login_required
 def index():
-    return render_template("index.html", username=session.get("user"), csrf_token=csrf_token())
+    return render_template(
+        "index.html",
+        username=session.get("user"),
+        user_role=user_role(session.get("user")),
+        csrf_token=csrf_token(),
+        csp_nonce=g.csp_nonce,
+    )
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1301,7 +1485,7 @@ def login():
             return render_template("login.html", error="Слишком много попыток. Повторите позже.", csrf_token=csrf_token()), 429
         username = request.form.get("username", "").strip()[:128]
         password = request.form.get("password", "")[:1024]
-        stored_hash = USERS.get(username, DUMMY_PASSWORD_HASH)
+        stored_hash = user_password_hash(username) or DUMMY_PASSWORD_HASH
         password_ok = verify_password(password, stored_hash)
         if username in USERS and password_ok:
             clear_login_failures()
@@ -1339,10 +1523,13 @@ def api_status():
             "monitoring_total": counts["monitoring_total"],
             "sources_count": _cache.get("sources_count", 0),
             "last_auto_refresh": _cache.get("last_auto_refresh"),
-            "refresh_owner": _cache.get("refresh_owner"),
+            "refresh_owner": _cache.get("refresh_owner") if user_role(session.get("user")) == "admin" else None,
             "refresh_status": _cache.get("refresh_status", "idle"),
             "refresh_error": _cache.get("refresh_error"),
             "refresh_finished_at": _cache.get("refresh_finished_at"),
+            "notification_status": _cache.get("notification_status", "not_requested"),
+            "notification_error": _cache.get("notification_error"),
+            "notification_sent_at": _cache.get("notification_sent_at"),
         })
 
 
@@ -1352,15 +1539,17 @@ def api_articles():
     sync_cache_from_disk_if_changed()
     country = request.args.get("country", "")
     category = request.args.get("category", "")
-    query = request.args.get("q", "").lower().strip()
+    query = request.args.get("q", "").lower().strip()[:500]
     mode = request.args.get("mode", "strict")
     if mode not in {"strict", "monitoring"}:
         return jsonify({"error": "invalid_mode"}), 400
     try:
-        page = max(1, int(request.args.get("page", 1)))
+        page = int(request.args.get("page", 1))
         per_page = int(request.args.get("per_page", 20))
     except (TypeError, ValueError):
         return jsonify({"error": "invalid_pagination"}), 400
+    if page < 1:
+        return jsonify({"error": "invalid_page", "min": 1}), 400
     if per_page < 1 or per_page > 50:
         return jsonify({"error": "invalid_per_page", "min": 1, "max": 50}), 400
 
@@ -1457,11 +1646,18 @@ def api_diagnostics():
     sync_cache_from_disk_if_changed()
     source_names = {source["name"] for source in ALL_SOURCES}
     with CACHE_LOCK:
+        is_loading = bool(_cache.get("loading"))
         diagnostics = [
             dict(item)
             for item in _cache.get("diagnostics", [])
             if item.get("name") in source_names
         ]
+    # The scraper updates this snapshot from worker threads. Prefer it while a
+    # refresh is running so the diagnostics panel reflects current work.
+    if is_loading:
+        live = [item for item in source_diagnostics_snapshot() if item.get("name") in source_names]
+        if live:
+            diagnostics = live
     if not diagnostics:
         diagnostics = [
             {
@@ -1513,6 +1709,7 @@ def api_sources():
 
 @app.route("/api/refresh", methods=["POST"])
 @login_required
+@roles_required("operator", "admin")
 def api_refresh():
     if not csrf_is_valid():
         return jsonify({"error": "invalid_csrf_token"}), 403
@@ -1537,6 +1734,7 @@ def api_history():
 
 @app.route("/api/history", methods=["DELETE"])
 @login_required
+@roles_required("admin")
 def api_history_clear():
     if not csrf_is_valid():
         return jsonify({"error": "invalid_csrf_token"}), 403
@@ -1562,6 +1760,7 @@ def api_history_download(record_id: str):
 
 @app.route("/api/email/status")
 @login_required
+@roles_required("admin")
 def api_email_status():
     return jsonify(email_status_payload())
 

@@ -29,7 +29,7 @@ class AppSecurityTests(unittest.TestCase):
         self.original_users = dict(app.USERS)
         self.original_dummy = app.DUMMY_PASSWORD_HASH
         app.USERS.clear()
-        app.USERS["tester"] = password_hash("Secure1!")
+        app.USERS["tester"] = {"password_hash": password_hash("Secure1!"), "role": "admin"}
         app.DUMMY_PASSWORD_HASH = password_hash("dummy-password")
         app.LOGIN_ATTEMPTS.clear()
         app.app.config.update(TESTING=True)
@@ -122,6 +122,7 @@ class AppSecurityTests(unittest.TestCase):
     def test_api_pagination_validation(self):
         self.authenticate()
         self.assertEqual(self.client.get("/api/articles?page=abc").status_code, 400)
+        self.assertEqual(self.client.get("/api/articles?page=0").status_code, 400)
         self.assertEqual(self.client.get("/api/articles?per_page=0").status_code, 400)
         self.assertEqual(self.client.get("/api/articles?per_page=-1").status_code, 400)
         self.assertEqual(self.client.get("/api/articles?per_page=51").status_code, 400)
@@ -135,7 +136,29 @@ class AppSecurityTests(unittest.TestCase):
         response = self.client.get("/login", headers={"Origin": "https://evil.example"})
         self.assertEqual(response.headers["X-Frame-Options"], "DENY")
         self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        self.assertNotIn("script-src 'self' 'unsafe-inline'", response.headers["Content-Security-Policy"])
         self.assertNotIn("Access-Control-Allow-Origin", response.headers)
+
+    def test_authenticated_interface_uses_nonce_and_private_cache_control(self):
+        self.authenticate()
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"<script nonce=", response.data)
+        self.assertNotIn(b"onclick=", response.data)
+        self.assertEqual(response.headers["Cache-Control"], "no-store, private")
+
+    def test_roles_protect_destructive_and_email_operations(self):
+        app.USERS["viewer"] = {"password_hash": password_hash("Viewer1!"), "role": "viewer"}
+        app.USERS["operator"] = {"password_hash": password_hash("Operator1!"), "role": "operator"}
+        viewer = app.app.test_client()
+        operator = app.app.test_client()
+        for client, username, password in ((viewer, "viewer", "Viewer1!"), (operator, "operator", "Operator1!")):
+            with client.session_transaction() as state:
+                state["_csrf_token"] = "role-csrf"
+            self.assertEqual(client.post("/login", data={"username": username, "password": password, "_csrf_token": "role-csrf"}).status_code, 302)
+        self.assertEqual(viewer.post("/api/refresh", headers={"X-CSRF-Token": "role-csrf"}).status_code, 403)
+        self.assertEqual(operator.delete("/api/history", headers={"X-CSRF-Token": "role-csrf"}).status_code, 403)
+        self.assertEqual(operator.get("/api/email/status").status_code, 403)
 
     def test_default_secret_is_not_used(self):
         self.assertNotEqual(
@@ -175,6 +198,20 @@ class DataQualityTests(unittest.TestCase):
         malicious = 'https://www.nist.gov/" onmouseover="alert(1)'
         self.assertFalse(scraper.is_valid_url(malicious))
         self.assertFalse(scraper.is_allowed_source_url(malicious))
+
+    def test_private_or_non_default_port_urls_are_rejected(self):
+        self.assertFalse(scraper.is_allowed_source_url("http://127.0.0.1:5000/admin"))
+        self.assertFalse(scraper.is_allowed_source_url("https://www.nist.gov:8443/test"))
+
+    def test_similar_but_distinct_legal_events_are_not_merged(self):
+        base = {
+            "country": "USA",
+            "date": "2026-06-20T00:00:00+00:00",
+            "legal_update_type": "Проект / рассмотрение",
+        }
+        left = {**base, "title": "Senate introduces artificial intelligence accountability bill", "link": "https://www.congress.gov/bill-a"}
+        right = {**base, "title": "Senate introduces artificial intelligence transparency bill", "link": "https://www.congress.gov/bill-b"}
+        self.assertFalse(scraper.articles_are_duplicate(left, right))
 
     def test_excel_formula_is_neutralized(self):
         article = {
@@ -400,7 +437,7 @@ class DataQualityTests(unittest.TestCase):
             old_index = app.HISTORY_INDEX_FILE
             old_users = dict(app.USERS)
             try:
-                app.USERS["tester"] = "pbkdf2_sha256$1$00$00"
+                app.USERS["tester"] = {"password_hash": "pbkdf2_sha256$1$00$00", "role": "admin"}
                 app.HISTORY_DIR = Path(directory)
                 app.HISTORY_INDEX_FILE = Path(directory) / "history.json"
                 report = Path(directory) / "update_test.xlsx"
@@ -446,6 +483,27 @@ class DataQualityTests(unittest.TestCase):
                 app.HISTORY_DIR = old_dir
                 app.HISTORY_INDEX_FILE = old_index
                 app.build_excel_report = old_builder
+
+    def test_history_pruning_keeps_newest_reports_and_deletes_old_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old_dir = app.HISTORY_DIR
+            try:
+                app.HISTORY_DIR = Path(directory)
+                reports = []
+                for index in range(3):
+                    report = app.HISTORY_DIR / f"update_{index}.xlsx"
+                    report.write_bytes(b"xlsx")
+                    reports.append({"id": str(index), "excel_file": report.name})
+
+                kept, deleted_files, failed_files = app.prune_update_history(reports, max_records=2)
+                self.assertEqual([item["id"] for item in kept], ["0", "1"])
+                self.assertEqual(deleted_files, 1)
+                self.assertEqual(failed_files, 0)
+                self.assertTrue((app.HISTORY_DIR / "update_0.xlsx").exists())
+                self.assertTrue((app.HISTORY_DIR / "update_1.xlsx").exists())
+                self.assertFalse((app.HISTORY_DIR / "update_2.xlsx").exists())
+            finally:
+                app.HISTORY_DIR = old_dir
 
 
 if __name__ == "__main__":

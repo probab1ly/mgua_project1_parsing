@@ -1,0 +1,22 @@
+[Unit]
+Description=AI Regulation Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-monitor
+Group=ai-monitor
+WorkingDirectory=/opt/ai-regulation-monitor
+EnvironmentFile=/etc/ai-regulation-monitor.env
+ExecStart=/opt/ai-regulation-monitor/.venv/bin/python run_server.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/ai-regulation-monitor
+
+[Install]
+WantedBy=multi-user.target

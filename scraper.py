@@ -11,6 +11,9 @@ import time
 import random
 import concurrent.futures
 import threading
+import ipaddress
+import os
+import socket
 from difflib import SequenceMatcher
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -32,6 +35,8 @@ SLOW_HOSTS = {
 MAX_WORKERS = 8
 # Общий лимит одного ручного обновления, чтобы приложение не зависало на медленных сайтах.
 COLLECT_TIMEOUT = 180
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_REDIRECTS = 3
 # Берем материалы минимум за последний год, с небольшим запасом для важных
 # актов на границе периода (например, начало июня 2025 при проверке в июне 2026).
 RECENT_DAYS = 1825
@@ -70,7 +75,16 @@ def make_session() -> requests.Session:
     session.mount("http://", adapter)
     return session
 
-SESSION = make_session()
+_HTTP_SESSIONS = threading.local()
+
+
+def http_session() -> requests.Session:
+    """Return a requests session isolated to the current worker thread."""
+    session = getattr(_HTTP_SESSIONS, "session", None)
+    if session is None:
+        session = make_session()
+        _HTTP_SESSIONS.session = session
+    return session
 
 SOURCE_DIAGNOSTICS: dict[str, dict] = {}
 DIAGNOSTICS_LOCK = threading.Lock()
@@ -134,7 +148,8 @@ def format_rejection_summary(raw_count: int, accepted_count: int, reasons: dict[
 
 
 def final_source_status(name: str) -> str:
-    current = SOURCE_DIAGNOSTICS.get(name, {}).get("status")
+    with DIAGNOSTICS_LOCK:
+        current = SOURCE_DIAGNOSTICS.get(name, {}).get("status")
     return current if current in {"failed", "timeout", "error", "unavailable"} else "ok"
 
 def fix_url(url: str) -> str:
@@ -238,7 +253,7 @@ def articles_are_duplicate(left: dict, right: dict) -> bool:
         return False
 
     date_distance = abs((to_datetime(left.get("date", "")) - to_datetime(right.get("date", ""))).days)
-    if date_distance > 21:
+    if date_distance > 7:
         return False
 
     left_type = left.get("legal_update_type", "")
@@ -259,7 +274,10 @@ def articles_are_duplicate(left: dict, right: dict) -> bool:
         min(len(left_key), len(right_key)) >= 35
         and (left_key in right_key or right_key in left_key)
     )
-    return sequence_similarity >= 0.84 or token_similarity >= 0.62 or containment
+    # Similar titles can describe separate drafts, amendments or consultations.
+    # Keep those records unless both similarity measures are strong, or a long
+    # title is actually contained in the other one.
+    return (sequence_similarity >= 0.92 and token_similarity >= 0.72) or containment
 
 
 def article_quality(article: dict) -> tuple:
@@ -409,12 +427,18 @@ ALLOWED_SOURCE_DOMAINS = {
 
 
 def hostname(url: str) -> str:
-    host = urllib.parse.urlparse(url).netloc.lower()
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
     return host[4:] if host.startswith("www.") else host
 
 
 def is_allowed_source_url(url: str) -> bool:
     if not is_valid_url(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.port not in {None, 80, 443}:
+            return False
+    except ValueError:
         return False
     host = hostname(url)
     return any(
@@ -430,6 +454,92 @@ def request_timeout_for(url: str) -> int:
 
 def html_timeout_for(url: str) -> int:
     return SLOW_REQUEST_TIMEOUT if hostname(url) in SLOW_HOSTS else HTML_REQUEST_TIMEOUT
+
+
+def is_public_host(host: str) -> bool:
+    """Reject loopback, private and special-use addresses before an HTTP request."""
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except socket.gaierror:
+        return False
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def is_safe_remote_url(url: str) -> bool:
+    return is_allowed_source_url(url) and is_public_host(hostname(url))
+
+
+def _read_limited_response(response: requests.Response) -> None:
+    content_length = response.headers.get("Content-Length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_RESPONSE_BYTES:
+                response.close()
+                raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} byte limit")
+        except ValueError as exc:
+            if "byte limit" in str(exc):
+                raise
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            response.close()
+            raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} byte limit")
+        chunks.append(chunk)
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+    response.close()
+
+
+def safe_get(
+    url: str,
+    *,
+    timeout: int | tuple[int, int],
+    headers: dict | None = None,
+    params: dict | None = None,
+) -> requests.Response:
+    """Fetch an allowlisted public URL with bounded content and checked redirects."""
+    request_url = requests.Request("GET", url, params=params).prepare().url
+    current_url = str(request_url)
+    for _ in range(MAX_REDIRECTS + 1):
+        if not is_safe_remote_url(current_url):
+            raise ValueError("blocked unsafe or non-allowlisted remote URL")
+        response = http_session().get(
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                return response
+            current_url = urllib.parse.urljoin(current_url, location)
+            continue
+        _read_limited_response(response)
+        return response
+    raise requests.exceptions.TooManyRedirects(f"too many redirects for {url}")
 
 
 
@@ -452,7 +562,7 @@ def fetch_html_text(url: str, *, allow_browser: bool = False) -> tuple[str, bool
     }
     if hostname(url) in SLOW_HOSTS:
         try:
-            resp = requests.get(url, headers=fallback_headers, timeout=(7, SLOW_REQUEST_TIMEOUT))
+            resp = safe_get(url, headers=fallback_headers, timeout=(7, SLOW_REQUEST_TIMEOUT))
             resp.raise_for_status()
             return response_text(resp), False
         except Exception as exc:
@@ -463,7 +573,7 @@ def fetch_html_text(url: str, *, allow_browser: bool = False) -> tuple[str, bool
             raise exc
 
     try:
-        resp = SESSION.get(url, timeout=(8, html_timeout_for(url)))
+        resp = safe_get(url, timeout=(8, html_timeout_for(url)))
         if resp.status_code not in (403, 429):
             resp.raise_for_status()
             return response_text(resp), False
@@ -472,7 +582,7 @@ def fetch_html_text(url: str, *, allow_browser: bool = False) -> tuple[str, bool
         first_error = exc
 
     try:
-        resp = requests.get(url, headers=fallback_headers, timeout=(10, SLOW_REQUEST_TIMEOUT))
+        resp = safe_get(url, headers=fallback_headers, timeout=(10, SLOW_REQUEST_TIMEOUT))
         resp.raise_for_status()
         return response_text(resp), False
     except Exception:
@@ -1225,7 +1335,7 @@ def fetch_rss(source: dict) -> list[dict]:
             update_source_diagnostic(source["name"], status="failed", message="domain is not in allowlist")
             return []
 
-        resp = SESSION.get(source["url"], timeout=request_timeout_for(source["url"]))
+        resp = safe_get(source["url"], timeout=request_timeout_for(source["url"]))
         if resp.status_code in (403, 404, 410):
             logger.warning(f"[{source['name']}] Недоступен (HTTP {resp.status_code}), пропуск")
             update_source_diagnostic(source["name"], status="unavailable", message=f"HTTP {resp.status_code}: source feed is unavailable or blocked")
@@ -1343,7 +1453,7 @@ def scrape_eurlex_ai() -> list[dict]:
                 f"?scope=EURLEX&text={urllib.parse.quote_plus(query)}"
                 "&lang=en&type=quick&qid=1"
             )
-            resp = SESSION.get(url, timeout=request_timeout_for(url))
+            resp = safe_get(url, timeout=request_timeout_for(url))
             time.sleep(random.uniform(0.7, 1.6))
             soup = BeautifulSoup(response_text(resp), "html.parser")
 
@@ -1412,7 +1522,7 @@ def scrape_congress_ai() -> list[dict]:
                 f"?q=%7B%22source%22%3A%22legislation%22%2C%22search%22%3A%22{search}%22%7D"
                 "&pageSize=10"
             )
-            resp = SESSION.get(url, timeout=request_timeout_for(url))
+            resp = safe_get(url, timeout=request_timeout_for(url))
             time.sleep(random.uniform(0.7, 1.6))
             soup = BeautifulSoup(response_text(resp), "html.parser")
 
@@ -1474,7 +1584,7 @@ def scrape_federal_register_ai() -> list[dict]:
                 "order": "newest",
                 "per_page": 100,
             }
-            resp = SESSION.get(
+            resp = safe_get(
                 "https://www.federalregister.gov/api/v1/documents.json",
                 params=params,
                 timeout=request_timeout_for("https://www.federalregister.gov"),
@@ -3122,7 +3232,7 @@ def best_link_from_block(block, base_url: str, link_selector: str = "") -> tuple
 def fetch_detail_context(url: str) -> tuple[str, str]:
     """Загружает страницу материала и возвращает основной текст и дату."""
     try:
-        resp = SESSION.get(url, timeout=html_timeout_for(url))
+        resp = safe_get(url, timeout=html_timeout_for(url))
         resp.raise_for_status()
         soup = BeautifulSoup(response_text(resp), "html.parser")
         description = soup.select_one(
@@ -3148,6 +3258,10 @@ def dynamic_html_fallback(url: str) -> str:
     The project keeps Playwright optional: if it is not installed, diagnostics
     will show that the static parser was used only.
     """
+    if os.environ.get("AI_MONITOR_ENABLE_BROWSER_FALLBACK", "0").lower() not in {"1", "true", "yes", "on"}:
+        return ""
+    if not is_safe_remote_url(url):
+        return ""
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except Exception:
@@ -3157,6 +3271,14 @@ def dynamic_html_fallback(url: str) -> str:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             page = browser.new_page(user_agent=HEADERS["User-Agent"])
+
+            def allow_only_source_requests(route, browser_request):
+                if is_safe_remote_url(browser_request.url):
+                    route.continue_()
+                else:
+                    route.abort()
+
+            page.route("**/*", allow_only_source_requests)
             page.goto(url, wait_until="networkidle", timeout=15000)
             html = page.content()
             browser.close()
@@ -3476,7 +3598,10 @@ def fetch_all_articles(include_diagnostics: bool = False):
                 try:
                     result = future.result(timeout=1)
                     all_articles.extend(result)
-                    current_diag = SOURCE_DIAGNOSTICS.get(name, {})
+                    current_diag = next(
+                        (item for item in source_diagnostics_snapshot() if item.get("name") == name),
+                        {},
+                    )
                     current_message = current_diag.get("message", "")
                     if final_source_status(name) == "ok" and current_message in {"", "waiting", "running"}:
                         result_count = len(result)
