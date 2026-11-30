@@ -1,5 +1,5 @@
 [Unit]
-Description=AI Regulation Monitor
+Description=TechRegulation Monitor
 After=network-online.target
 Wants=network-online.target
 

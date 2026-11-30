@@ -149,11 +149,11 @@ def main() -> int:
         return 1
 
     msg = EmailMessage()
-    msg["Subject"] = "AI Regulation Monitor: Yandex SMTP test"
+    msg["Subject"] = "TechRegulation Monitor: Yandex SMTP test"
     msg["From"] = sender
     msg["To"] = ", ".join(recipients)
     msg.set_content(
-        "Тестовое письмо AI Regulation Monitor.\n\n"
+        "Тестовое письмо TechRegulation Monitor.\n\n"
         f"Время отправки: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         "Если это письмо пришло, SMTP-сервер настроен корректно.\n"
     )

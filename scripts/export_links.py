@@ -29,7 +29,7 @@ def main():
     articles = data.get("articles", [])
 
     md_lines = [
-        "# Ссылки после парсинга AI Regulation Monitor",
+        "# Ссылки после парсинга TechRegulation Monitor",
         "",
         f"Сформировано: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"Последнее обновление кэша: {clean(data.get('last_updated')) or 'не указано'}",

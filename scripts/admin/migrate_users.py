@@ -1,4 +1,4 @@
-"""Convert legacy AI Regulation Monitor users.json records to explicit roles.
+"""Convert legacy TechRegulation Monitor users.json records to explicit roles.
 
 Usage:
     python scripts/admin/migrate_users.py --admin adm24
